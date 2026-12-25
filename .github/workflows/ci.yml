@@ -52,3 +52,41 @@ jobs:
       - name: Checkout
         id: checkout
         uses: actions/checkout@v4
+      # 冒烟测试：用真实 action 跑一次“非法输入”，必须让步骤失败。
+      # 这里刻意不提供凭据——空/非法 path 必须在发请求前就 setFailed。
+      - name: Run action with invalid input
+        id: action-invalid-input
+        continue-on-error: true
+        uses: ./
+        with:
+          path: index.json
+
+      - name: Assert that invalid input fails the step
+        env:
+          OUTCOME: ${{ steps.action-invalid-input.outcome }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to fail on invalid input, got: $OUTCOME"
+            exit 1
+          fi
+
+      # 冒烟测试：目录输入必须以明确的失败信息结束，而不是挂起直到超时
+      - name: Run action with a directory as source
+        id: action-dir-input
+        continue-on-error: true
+        uses: ./
+        with:
+          path: .->/
+        env:
+          UPYUN_SERVICE_NAME: dummy
+          UPYUN_OPERATOR: dummy
+          UPYUN_PASSWORD: dummy
+
+      - name: Assert that directory input fails fast
+        env:
+          OUTCOME: ${{ steps.action-dir-input.outcome }}
+        run: |
+          if [ "$OUTCOME" != "failure" ]; then
+            echo "expected the action to fail on a directory source, got: $OUTCOME"
+            exit 1
+          fi

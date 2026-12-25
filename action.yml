@@ -10,13 +10,16 @@ branding:
 # Define your inputs here.
 inputs:
   path:
-    description: 'input path parameters'
+    description: >-
+      One mapping per line in the form "localPath->remoteDir". remoteDir may be
+      "/" for the bucket root. Paths containing spaces are not supported.
     required: true
 
 # Define your outputs here.
 outputs:
   result:
-    description: 'output result'
+    description: >-
+      JSON array of { srcPath, destPath, ok, remotePath, uuid, error }.
 
 runs:
   using: node20
