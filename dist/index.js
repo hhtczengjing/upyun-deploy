@@ -32360,7 +32360,9 @@ exports["default"] = _default;
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.Inputs = void 0;
-/* eslint-disable no-unused-vars */
+// no-shadow 对 TS enum 声明本身报误报（报在 `export enum Inputs` 这一行），
+// 与下方已有的 unused-vars 豁免原因相同，故一并在此文件内关闭。
+/* eslint-disable no-shadow, no-unused-vars */
 var Inputs;
 (function (Inputs) {
     Inputs["Path"] = "path";
@@ -32398,10 +32400,12 @@ var __importStar = (this && this.__importStar) || function (mod) {
     return result;
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+/* eslint-disable no-shadow */
 const core = __importStar(__nccwpck_require__(2186));
 const main_1 = __nccwpck_require__(399);
-(0, main_1.run)().catch(error => {
-    core.setFailed(error.message);
+// eslint-disable-next-line github/no-then -- 顶层没有 async 上下文，这里只能用 .catch 兜底
+(0, main_1.run)().catch((error) => {
+    core.setFailed(error instanceof Error ? error.message : String(error));
 });
 
 
@@ -32439,20 +32443,32 @@ Object.defineProperty(exports, "__esModule", ({ value: true }));
 exports.getInputs = void 0;
 const core = __importStar(__nccwpck_require__(2186));
 const constants_1 = __nccwpck_require__(9042);
+/**
+ * 解析 `path` 输入，格式为每行一条 `本地路径->远端目录`。
+ *
+ * 无法解析的行不再被静默丢弃：它们会作为 `invalidLines` 返回，由调用方决定
+ * 是否让步骤失败，否则 `dist->/` 这类笔误会导致“什么都没传但显示成功”。
+ */
 function getInputs() {
-    const path = core.getInput(constants_1.Inputs.Path, { required: true });
-    const lines = path.split(/[\s\n]/);
+    const raw = core.getInput(constants_1.Inputs.Path, { required: true });
+    const lines = raw
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(line => line.length > 0);
     const inputs = [];
+    const invalidLines = [];
     for (const line of lines) {
         const items = line.split('->');
-        if (items.length === 2) {
-            const srcPath = items[0].trim();
-            const destPath = items[1].trim();
-            const input = { srcPath: srcPath, destPath: destPath };
-            inputs.push(input);
+        if (items.length === 2 &&
+            items[0].trim() !== '' &&
+            items[1].trim() !== '') {
+            inputs.push({ srcPath: items[0].trim(), destPath: items[1].trim() });
+        }
+        else {
+            invalidLines.push(line);
         }
     }
-    return inputs;
+    return { inputs, invalidLines };
 }
 exports.getInputs = getInputs;
 
@@ -32493,34 +32509,68 @@ const core = __importStar(__nccwpck_require__(2186));
 const input_helper_1 = __nccwpck_require__(6455);
 const upyun_helper_1 = __nccwpck_require__(680);
 async function run() {
-    // Parse inputs from workflow steps define
-    const inputs = (0, input_helper_1.getInputs)();
+    const { inputs, invalidLines } = (0, input_helper_1.getInputs)();
+    // 1. 解析失败的行要显式报出来，不能继续跑
+    for (const line of invalidLines) {
+        core.error(`invalid path mapping (expected "src->destPath"): ${line}`);
+    }
+    // 2. 一条都没解析出来时，直接失败：无论是笔误还是漏填，
+    //    “什么都没上传却显示成功”都是最危险的静默失败
     if (inputs.length === 0) {
-        core.error(`No artifacts will be uploaded.`);
+        core.setOutput('result', JSON.stringify([]));
+        core.setFailed(invalidLines.length > 0
+            ? `no valid path mapping found; ${invalidLines.length} line(s) could not be parsed`
+            : 'no artifacts specified in the "path" input');
         return;
     }
-    // Start to upload artifact
     const results = [];
     for (const input of inputs) {
-        core.info(`Start to upload artifact from ${input.srcPath} to ${input.destPath}`);
+        let result;
         try {
-            const result = await (0, upyun_helper_1.uploadArtifact)(input.srcPath, input.destPath);
-            results.push({
-                srcPath: input.srcPath,
-                destPath: input.destPath,
-                result: result
-            });
+            result = await (0, upyun_helper_1.uploadArtifact)(input.srcPath, input.destPath);
         }
-        catch (e) {
-            results.push({
-                srcPath: input.srcPath,
-                destPath: input.destPath,
-                result: false
-            });
+        catch (error) {
+            // 网络/鉴权等异常同样要算作失败，而不是让整个步骤带着数组正常结束
+            const annotated = error;
+            result = {
+                ok: false,
+                kind: 'exception',
+                stage: annotated.stage,
+                uuid: annotated.uuid,
+                remotePath: annotated.remotePath,
+                error: error.message
+            };
+        }
+        results.push({ ...result, ...input });
+        if (result.ok) {
+            core.info(`uploaded: ${input.srcPath} -> ${result.remotePath}`);
+        }
+        else {
+            core.error(`failed: ${input.srcPath} -> ${input.destPath}: ${result.error}`);
+            // 单独一行打印排障上下文：multipart 问题几乎都要靠 uuid + 阶段定位
+            const context = [
+                `stage=${result.stage ?? 'unknown'}`,
+                `kind=${result.kind ?? 'unknown'}`,
+                result.remotePath ? `remotePath=${result.remotePath}` : undefined,
+                result.uuid ? `uuid=${result.uuid}` : undefined
+            ].filter(Boolean);
+            core.error(`  ↳ ${context.join(', ')}`);
+            if (result.kind === 'silent-drop') {
+                core.warning('The upload API reported success but the object on the bucket does ' +
+                    'not match the local file. This is NOT a transient network error: ' +
+                    'check the remote object manually before retrying.');
+            }
         }
     }
-    // Set outputs for other workflow steps to use
+    // 3. 无论如何都先写出 output，保证下游“检查上传结果”的步骤仍有数据可看
     core.setOutput('result', JSON.stringify(results));
+    const failures = results.filter(r => !r.ok);
+    if (failures.length > 0) {
+        const details = failures
+            .map(f => `${f.srcPath} (${f.error ?? 'unknown error'})`)
+            .join('; ');
+        core.setFailed(`${failures.length}/${results.length} artifact(s) failed to upload: ${details}`);
+    }
 }
 exports.run = run;
 
@@ -32559,64 +32609,136 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.uploadArtifact = void 0;
-const upyun = __importStar(__nccwpck_require__(6669));
-const utils = __importStar(__nccwpck_require__(1314));
-const path_1 = __importDefault(__nccwpck_require__(1017));
+exports.uploadArtifact = exports.buildRemotePath = void 0;
+/* eslint-disable no-shadow */
+// eslint-disable-next-line import/no-unresolved -- 运行时导出已确认包含 Client/Service，属 import/named 误报
+// eslint-disable-next-line import/named
+const upyun_1 = __nccwpck_require__(6669);
 const core = __importStar(__nccwpck_require__(2186));
-async function uploadArtifact(srcPath, destPath, opts = {}) {
-    return new Promise((resolve, reject) => {
-        const serviceName = process.env.UPYUN_SERVICE_NAME;
-        const operatorName = process.env.UPYUN_OPERATOR;
-        const password = process.env.UPYUN_PASSWORD;
-        if (!serviceName) {
-            core.error(`error: UPYUN_SERVICE_NAME is empty`);
-            resolve(false);
-            return;
+const path_1 = __importDefault(__nccwpck_require__(1017));
+const utils_1 = __nccwpck_require__(1314);
+/** 统一构造失败结果，保证每个出口都带上阶段信息 */
+function fail(remotePath, stage, kind, error, uuid) {
+    return { ok: false, remotePath, uuid, stage, kind, error };
+}
+function buildService() {
+    // 环境变量缺失属于配置错误，应该在真正发请求前就失败
+    const missing = [
+        'UPYUN_SERVICE_NAME',
+        'UPYUN_OPERATOR',
+        'UPYUN_PASSWORD'
+    ].filter(name => !process.env[name]);
+    if (missing.length > 0) {
+        throw new Error(`missing environment variable(s): ${missing.join(', ')}`);
+    }
+    return new upyun_1.Service(process.env.UPYUN_SERVICE_NAME, process.env.UPYUN_OPERATOR, process.env.UPYUN_PASSWORD);
+}
+/** 给 SDK 抛出的异常补上阶段信息，然后重新抛出（不吞掉原始错误） */
+function annotate(error, stage, remotePath, uuid) {
+    const err = (error instanceof Error ? error : new Error(String(error)));
+    err.stage = stage;
+    err.remotePath = remotePath;
+    if (uuid) {
+        err.uuid = uuid;
+    }
+    throw err;
+}
+/** 由桶内目录和本地文件拼出远端完整路径，保证结果始终以单个 `/` 开头 */
+function buildRemotePath(destPath, srcPath) {
+    const dir = (0, utils_1.normalizeRemoteDir)(destPath);
+    const base = path_1.default.parse(srcPath).base;
+    if (!base) {
+        throw new Error(`cannot derive a file name from srcPath: ${srcPath}`);
+    }
+    return dir === '' ? `/${base}` : `/${dir}/${base}`;
+}
+exports.buildRemotePath = buildRemotePath;
+/**
+ * 上传单个文件。
+ *
+ * 约定：上传链路上的任何失败（凭据缺失、某个分片失败、complete 被拒、回读校验不过）
+ * 都以返回 `{ ok: false }` 的形式表达，保证调用方一定能拿到结构化的失败原因；
+ * 未预期的异常（网络错误等）原样抛出，由 `run()` 捕获后并入同一份结果。
+ * 这里绝不再静默 resolve，否则就会出现“日志绿色但文件没写”。
+ */
+async function uploadArtifact(srcPath, destPath) {
+    const remotePath = buildRemotePath(destPath, srcPath);
+    core.info(`uploading: ${srcPath} -> ${remotePath}`);
+    if (!(0, utils_1.isFile)(srcPath)) {
+        return fail(remotePath, 'precheck', 'config', `srcPath is not a regular file: ${srcPath}`);
+    }
+    let client;
+    try {
+        client = new upyun_1.Client(buildService());
+    }
+    catch (error) {
+        // 凭据缺失是可预期的配置错误，同样以结构化结果返回
+        return fail(remotePath, 'precheck', 'config', error.message);
+    }
+    // 1. initiate 阶段：必须同时拿到 2xx 与 uuid，否则后续所有请求都会带着空的
+    //    x-upyun-multi-uuid 发出，又拍云可能返回 204 却没真正写入。
+    let init;
+    try {
+        init = await client.initMultipartUpload(remotePath, srcPath);
+    }
+    catch (error) {
+        annotate(error, 'initiate', remotePath);
+    }
+    if (init === false) {
+        return fail(remotePath, 'initiate', 'rejected', 'initMultipartUpload was rejected by upyun');
+    }
+    const { fileSize, partCount, uuid } = init;
+    if (!uuid) {
+        // SDK 在响应头缺失时会把 uuid 置为 undefined，此时必须直接失败，
+        // 而不是继续拿 undefined 去 complete（会变成一次无法发现的空写入）。
+        return fail(remotePath, 'initiate', 'rejected', 'initMultipartUpload returned no x-upyun-multi-uuid; aborting');
+    }
+    core.info(`multipart session started: remotePath=${remotePath}, uuid=${uuid}, ` +
+        `fileSize=${fileSize}, partCount=${partCount}`);
+    // 2. 逐个分片上传，任何一片失败都要立即中止，不留半成品
+    for (let partId = 0; partId < partCount; partId++) {
+        let uploaded;
+        try {
+            uploaded = await client.multipartUpload(remotePath, srcPath, uuid, partId);
         }
-        if (!srcPath || !destPath) {
-            core.error(`error: srcPath/destPath is empty`);
-            resolve(false);
-            return;
+        catch (error) {
+            annotate(error, 'upload', remotePath, uuid);
         }
-        const remotePath = `${destPath}/${path_1.default.parse(srcPath).base}`;
-        const filePath = srcPath;
-        core.info(`remotePath: ${remotePath}, filePath: ${filePath}`);
-        if (!utils.isFile(srcPath)) {
-            core.error(`srcPath: ${srcPath} is not file`);
-            resolve(false);
-            return;
+        if (!uploaded) {
+            return fail(remotePath, 'upload', 'rejected', `part ${partId}/${partCount} upload was rejected by upyun`, uuid);
         }
-        const service = new upyun.Service(serviceName, operatorName, password);
-        const client = new upyun.Client(service);
-        client
-            .initMultipartUpload(remotePath, filePath)
-            .then(result => {
-            if (!result) {
-                resolve(false);
-                return;
-            }
-            const { fileSize, partCount, uuid } = result;
-            core.debug(`fileSize: ${fileSize}, partCount: ${partCount}, uuid: ${uuid}`);
-            const promises = Array.apply(null, { length: partCount }).map((_, partId) => {
-                return client.multipartUpload(remotePath, filePath, uuid, partId);
-            });
-            Promise.all(promises)
-                .then(() => {
-                core.info(`completeMultipartUpload: ${uuid} ${remotePath}`);
-                const result = client.completeMultipartUpload(remotePath, uuid);
-                resolve(result);
-            })
-                .catch(error => {
-                core.error(`multipartUpload error: ${JSON.stringify(error)}`);
-                reject(error);
-            });
-        })
-            .catch(error => {
-            core.error(`initMultipartUpload error: ${JSON.stringify(error)}`);
-            reject(error);
-        });
-    });
+    }
+    // 3. complete：SDK 只把 201/204 视为成功，这里再断言一次
+    core.info(`completeMultipartUpload: remotePath=${remotePath}, uuid=${uuid}`);
+    let completed;
+    try {
+        completed = await client.completeMultipartUpload(remotePath, uuid);
+    }
+    catch (error) {
+        annotate(error, 'complete', remotePath, uuid);
+    }
+    if (!completed) {
+        return fail(remotePath, 'complete', 'rejected', 'completeMultipartUpload was rejected by upyun', uuid);
+    }
+    // 4. 回读确认：HEAD 拿到的字节数必须与本地一致，避免“接口成功但内容没落地”
+    let remote;
+    try {
+        remote = await client.headFile(remotePath);
+    }
+    catch (error) {
+        annotate(error, 'verify', remotePath, uuid);
+    }
+    if (remote === false || remote === null) {
+        // complete 返回成功却读不到文件：这是又拍云端“接受但丢弃”的典型特征，
+        // 单独归类，避免被当成普通网络失败处理
+        return fail(remotePath, 'verify', 'silent-drop', 'completeMultipartUpload reported success but the file is not visible ' +
+            'via headFile (possible silent drop on the upyun side); verify the ' +
+            'source object manually before retrying', uuid);
+    }
+    if (Number(remote.size) !== fileSize) {
+        return fail(remotePath, 'verify', 'silent-drop', `size mismatch after upload: remote=${remote.size}, local=${fileSize}`, uuid);
+    }
+    return { ok: true, remotePath, uuid };
 }
 exports.uploadArtifact = uploadArtifact;
 
@@ -32632,23 +32754,30 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.isFile = exports.isDirectory = exports.exists = exports.readFile = void 0;
+exports.isFile = exports.normalizeRemoteDir = void 0;
 const fs_1 = __importDefault(__nccwpck_require__(7147));
-function readFile(path, encoding = 'utf8') {
-    return fs_1.default.readFileSync(path);
+/**
+ * 把用户在 `path` 输入里写的目录规范化成桶内相对目录：
+ * `/`、`''`、`//`、`/dist/` 分别得到 `''`、`''`、`''`、`dist`。
+ *
+ * 这一步是必须的：SDK 用 `url.resolve('/', remotePath)` 处理远端路径，
+ * 如果直接拼出 `//index.json`，`//` 会被当成协议相对 URL，主机名会被替换成
+ * `index.json`，请求会打到完全无关的主机上。
+ */
+function normalizeRemoteDir(destPath) {
+    return destPath
+        .trim()
+        .replace(/\\/g, '/') // Windows 风格分隔符统一成 `/`
+        .replace(/^\/+/, '')
+        .replace(/\/+$/, '');
 }
-exports.readFile = readFile;
-function exists(path) {
-    return fs_1.default.existsSync(path);
-}
-exports.exists = exists;
-function isDirectory(path) {
-    return fs_1.default.existsSync(path) && fs_1.default.statSync(path).isDirectory();
-}
-exports.isDirectory = isDirectory;
-function isFile(path) {
-    const fileStates = fs_1.default.lstatSync(path);
-    return fileStates.isFile();
+exports.normalizeRemoteDir = normalizeRemoteDir;
+/** 是否为普通文件；先判断存在性，避免 lstatSync 在目录/不存在时直接抛异常 */
+function isFile(srcPath) {
+    if (!fs_1.default.existsSync(srcPath)) {
+        return false;
+    }
+    return fs_1.default.statSync(srcPath).isFile();
 }
 exports.isFile = isFile;
 
