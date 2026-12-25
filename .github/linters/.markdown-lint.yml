@@ -6,6 +6,11 @@ MD004:
 MD029:
   style: one
 
+# Duplicate headings
+# Keep a Changelog 会在每个版本下重复 Added/Changed/Fixed 等小节标题，
+# 属于规范用法，因此关闭该规则
+MD024: false
+
 # Spaces after list markers
 MD030:
   ul_single: 1
